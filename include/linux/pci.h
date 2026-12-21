@@ -535,7 +535,8 @@ struct pci_dev {
 	/* These methods index pci_reset_fn_methods[] */
 	u8 reset_methods[PCI_NUM_RESET_METHODS]; /* In priority order */
 
-	ANDROID_KABI_RESERVE(1);
+	/* Bridge secondary bus number at FW/OS handoff */
+	ANDROID_KABI_USE(1, unsigned char fw_sec_busnr);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
