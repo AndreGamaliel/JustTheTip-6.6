@@ -629,7 +629,6 @@ static void gpiodev_release(struct device *dev)
 	ida_free(&gpio_ida, gdev->id);
 	kfree_const(gdev->label);
 	kfree(gdev->descs);
-	cleanup_srcu_struct(&gdev->srcu);
 	kfree(gdev);
 }
 
@@ -847,11 +846,6 @@ int gpiochip_add_data_with_key(struct gpio_chip *gc, void *data,
 	}
 
 	gdev->ngpio = gc->ngpio;
-	gdev->can_sleep = gc->can_sleep;
-
-	ret = init_srcu_struct(&gdev->srcu);
-	if (ret)
-		goto err_free_label;
 
 	spin_lock_irqsave(&gpio_lock, flags);
 
@@ -869,7 +863,7 @@ int gpiochip_add_data_with_key(struct gpio_chip *gc, void *data,
 			spin_unlock_irqrestore(&gpio_lock, flags);
 			ret = base;
 			base = 0;
-			goto err_cleanup_gdev_srcu;
+			goto err_free_label;
 		}
 		/*
 		 * TODO: it should not be necessary to reflect the assigned
@@ -888,7 +882,7 @@ int gpiochip_add_data_with_key(struct gpio_chip *gc, void *data,
 	if (ret) {
 		spin_unlock_irqrestore(&gpio_lock, flags);
 		chip_err(gc, "GPIO integer space overlap, cannot add chip\n");
-		goto err_cleanup_gdev_srcu;
+		goto err_free_label;
 	}
 
 	for (i = 0; i < gc->ngpio; i++)
@@ -981,16 +975,14 @@ err_remove_of_chip:
 err_free_gpiochip_mask:
 	gpiochip_free_valid_mask(gc);
 err_remove_from_list:
+	spin_lock_irqsave(&gpio_lock, flags);
+	list_del(&gdev->list);
+	spin_unlock_irqrestore(&gpio_lock, flags);
 	if (gdev->dev.release) {
 		/* release() has been registered by gpiochip_setup_dev() */
 		gpio_device_put(gdev);
 		goto err_print_message;
 	}
-	spin_lock_irqsave(&gpio_lock, flags);
-	list_del(&gdev->list);
-	spin_unlock_irqrestore(&gpio_lock, flags);
-err_cleanup_gdev_srcu:
-	cleanup_srcu_struct(&gdev->srcu);
 err_free_label:
 	kfree_const(gdev->label);
 err_free_descs:
@@ -1030,8 +1022,7 @@ void gpiochip_remove(struct gpio_chip *gc)
 	gpiochip_sysfs_unregister(gdev);
 	gpiochip_free_hogs(gc);
 	/* Numb the device, cancelling all outstanding operations */
-	WRITE_ONCE(gdev->chip, NULL);
-	synchronize_srcu(&gdev->srcu);
+	gdev->chip = NULL;
 	gpiochip_irqchip_remove(gc);
 	acpi_gpiochip_remove(gc);
 	of_gpiochip_remove(gc);
@@ -2881,8 +2872,6 @@ static int gpiod_get_raw_value_commit(const struct gpio_desc *desc)
 static int gpio_chip_get_multiple(struct gpio_chip *gc,
 				  unsigned long *mask, unsigned long *bits)
 {
-	lockdep_assert_held(&gc->gpiodev->srcu);
-
 	if (gc->get_multiple)
 		return gc->get_multiple(gc, mask, bits);
 	if (gc->get) {
@@ -2905,7 +2894,6 @@ int gpiod_get_array_value_complex(bool raw, bool can_sleep,
 				  struct gpio_array *array_info,
 				  unsigned long *value_bitmap)
 {
-	struct gpio_chip *gc;
 	int ret, i = 0;
 
 	/*
@@ -2915,17 +2903,13 @@ int gpiod_get_array_value_complex(bool raw, bool can_sleep,
 	 */
 	if (array_info && array_info->desc == desc_array &&
 	    array_size <= array_info->size &&
-	    BITS_TO_LONGS(array_info->gdev->ngpio) <= BITS_TO_LONGS(array_size) &&
+	    BITS_TO_LONGS(array_info->chip->ngpio) <= BITS_TO_LONGS(array_size) &&
 	    (void *)array_info == desc_array + array_info->size) {
 		if (!can_sleep)
-			WARN_ON(array_info->gdev->can_sleep);
+			WARN_ON(array_info->chip->can_sleep);
 
-		guard(srcu)(&array_info->gdev->srcu);
-		gc = READ_ONCE(array_info->gdev->chip);
-		if (!gc)
-			return -ENODEV;
-
-		ret = gpio_chip_get_multiple(gc, array_info->get_mask,
+		ret = gpio_chip_get_multiple(array_info->chip,
+					     array_info->get_mask,
 					     value_bitmap);
 		if (ret)
 			return ret;
@@ -2942,16 +2926,11 @@ int gpiod_get_array_value_complex(bool raw, bool can_sleep,
 	}
 
 	while (i < array_size) {
-		struct gpio_device *gdev = desc_array[i]->gdev;
+		struct gpio_chip *gc = desc_array[i]->gdev->chip;
 		DECLARE_BITMAP(fastpath_mask, FASTPATH_NGPIO);
 		DECLARE_BITMAP(fastpath_bits, FASTPATH_NGPIO);
 		unsigned long *mask, *bits;
 		int first, j;
-
-		guard(srcu)(&gdev->srcu);
-		gc = READ_ONCE(gdev->chip);
-		if (!gc)
-			return -ENODEV;
 
 		if (likely(gc->ngpio <= FASTPATH_NGPIO)) {
 			mask = fastpath_mask;
@@ -2987,7 +2966,8 @@ int gpiod_get_array_value_complex(bool raw, bool can_sleep,
 			if (array_info)
 				i = find_next_zero_bit(array_info->get_mask,
 						       array_size, i);
-		} while (i < array_size && desc_array[i]->gdev == gdev);
+		} while ((i < array_size) &&
+			 (desc_array[i]->gdev->chip == gc));
 
 		ret = gpio_chip_get_multiple(gc, mask, bits);
 		if (ret) {
@@ -3036,7 +3016,7 @@ int gpiod_get_raw_value(const struct gpio_desc *desc)
 {
 	VALIDATE_DESC(desc);
 	/* Should be using gpiod_get_raw_value_cansleep() */
-	WARN_ON(desc->gdev->can_sleep);
+	WARN_ON(desc->gdev->chip->can_sleep);
 	return gpiod_get_raw_value_commit(desc);
 }
 EXPORT_SYMBOL_GPL(gpiod_get_raw_value);
@@ -3057,7 +3037,7 @@ int gpiod_get_value(const struct gpio_desc *desc)
 
 	VALIDATE_DESC(desc);
 	/* Should be using gpiod_get_value_cansleep() */
-	WARN_ON(desc->gdev->can_sleep);
+	WARN_ON(desc->gdev->chip->can_sleep);
 
 	value = gpiod_get_raw_value_commit(desc);
 	if (value < 0)
@@ -3125,14 +3105,13 @@ EXPORT_SYMBOL_GPL(gpiod_get_array_value);
 
 /*
  *  gpio_set_open_drain_value_commit() - Set the open drain gpio's value.
- * @gc: GPIO chip backing the descriptor
  * @desc: gpio descriptor whose state need to be set.
  * @value: Non-zero for setting it HIGH otherwise it will set to LOW.
  */
-static void gpio_set_open_drain_value_commit(struct gpio_chip *gc,
-					     struct gpio_desc *desc, bool value)
+static void gpio_set_open_drain_value_commit(struct gpio_desc *desc, bool value)
 {
 	int ret = 0;
+	struct gpio_chip *gc = desc->gdev->chip;
 	int offset = gpio_chip_hwgpio(desc);
 
 	if (value) {
@@ -3151,14 +3130,13 @@ static void gpio_set_open_drain_value_commit(struct gpio_chip *gc,
 
 /*
  *  _gpio_set_open_source_value() - Set the open source gpio's value.
- * @gc: GPIO chip backing the descriptor
  * @desc: gpio descriptor whose state need to be set.
  * @value: Non-zero for setting it HIGH otherwise it will set to LOW.
  */
-static void gpio_set_open_source_value_commit(struct gpio_chip *gc,
-					      struct gpio_desc *desc, bool value)
+static void gpio_set_open_source_value_commit(struct gpio_desc *desc, bool value)
 {
 	int ret = 0;
+	struct gpio_chip *gc = desc->gdev->chip;
 	int offset = gpio_chip_hwgpio(desc);
 
 	if (value) {
@@ -3197,8 +3175,6 @@ static void gpiod_set_raw_value_commit(struct gpio_desc *desc, bool value)
 static void gpio_chip_set_multiple(struct gpio_chip *gc,
 				   unsigned long *mask, unsigned long *bits)
 {
-	lockdep_assert_held(&gc->gpiodev->srcu);
-
 	if (gc->set_multiple) {
 		gc->set_multiple(gc, mask, bits);
 	} else {
@@ -3216,7 +3192,6 @@ int gpiod_set_array_value_complex(bool raw, bool can_sleep,
 				  struct gpio_array *array_info,
 				  unsigned long *value_bitmap)
 {
-	struct gpio_chip *gc;
 	int i = 0;
 
 	/*
@@ -3227,21 +3202,15 @@ int gpiod_set_array_value_complex(bool raw, bool can_sleep,
 	if (array_info && array_info->desc == desc_array &&
 	    array_size <= array_info->size &&
 	    (void *)array_info == desc_array + array_info->size) {
-		struct gpio_device *gdev = array_info->gdev;
-
 		if (!can_sleep)
-			WARN_ON(gdev->can_sleep);
-
-		guard(srcu)(&gdev->srcu);
-		gc = READ_ONCE(gdev->chip);
-		if (!gc)
-			return -ENODEV;
+			WARN_ON(array_info->chip->can_sleep);
 
 		if (!raw && !bitmap_empty(array_info->invert_mask, array_size))
 			bitmap_xor(value_bitmap, value_bitmap,
 				   array_info->invert_mask, array_size);
 
-		gpio_chip_set_multiple(gc, array_info->set_mask, value_bitmap);
+		gpio_chip_set_multiple(array_info->chip, array_info->set_mask,
+				       value_bitmap);
 
 		i = find_first_zero_bit(array_info->set_mask, array_size);
 		if (i == array_size)
@@ -3251,16 +3220,11 @@ int gpiod_set_array_value_complex(bool raw, bool can_sleep,
 	}
 
 	while (i < array_size) {
-		struct gpio_device *gdev = desc_array[i]->gdev;
+		struct gpio_chip *gc = desc_array[i]->gdev->chip;
 		DECLARE_BITMAP(fastpath_mask, FASTPATH_NGPIO);
 		DECLARE_BITMAP(fastpath_bits, FASTPATH_NGPIO);
 		unsigned long *mask, *bits;
 		int count = 0;
-
-		guard(srcu)(&gdev->srcu);
-		gc = READ_ONCE(gdev->chip);
-		if (!gc)
-			return -ENODEV;
 
 		if (likely(gc->ngpio <= FASTPATH_NGPIO)) {
 			mask = fastpath_mask;
@@ -3304,9 +3268,9 @@ int gpiod_set_array_value_complex(bool raw, bool can_sleep,
 			 * open drain and open source outputs are set individually
 			 */
 			if (test_bit(FLAG_OPEN_DRAIN, &desc->flags) && !raw) {
-				gpio_set_open_drain_value_commit(gc, desc, value);
+				gpio_set_open_drain_value_commit(desc, value);
 			} else if (test_bit(FLAG_OPEN_SOURCE, &desc->flags) && !raw) {
-				gpio_set_open_source_value_commit(gc, desc, value);
+				gpio_set_open_source_value_commit(desc, value);
 			} else {
 				__set_bit(hwgpio, mask);
 				__assign_bit(hwgpio, bits, value);
@@ -3317,7 +3281,8 @@ int gpiod_set_array_value_complex(bool raw, bool can_sleep,
 			if (array_info)
 				i = find_next_zero_bit(array_info->set_mask,
 						       array_size, i);
-		} while (i < array_size && desc_array[i]->gdev == gdev);
+		} while ((i < array_size) &&
+			 (desc_array[i]->gdev->chip == gc));
 		/* push collected bits to outputs */
 		if (count != 0)
 			gpio_chip_set_multiple(gc, mask, bits);
@@ -3345,7 +3310,7 @@ void gpiod_set_raw_value(struct gpio_desc *desc, int value)
 {
 	VALIDATE_DESC_VOID(desc);
 	/* Should be using gpiod_set_raw_value_cansleep() */
-	WARN_ON(desc->gdev->can_sleep);
+	WARN_ON(desc->gdev->chip->can_sleep);
 	gpiod_set_raw_value_commit(desc, value);
 }
 EXPORT_SYMBOL_GPL(gpiod_set_raw_value);
@@ -3364,9 +3329,9 @@ static void gpiod_set_value_nocheck(struct gpio_desc *desc, int value)
 	if (test_bit(FLAG_ACTIVE_LOW, &desc->flags))
 		value = !value;
 	if (test_bit(FLAG_OPEN_DRAIN, &desc->flags))
-		gpio_set_open_drain_value_commit(desc->gdev->chip, desc, value);
+		gpio_set_open_drain_value_commit(desc, value);
 	else if (test_bit(FLAG_OPEN_SOURCE, &desc->flags))
-		gpio_set_open_source_value_commit(desc->gdev->chip, desc, value);
+		gpio_set_open_source_value_commit(desc, value);
 	else
 		gpiod_set_raw_value_commit(desc, value);
 }
@@ -3386,7 +3351,7 @@ void gpiod_set_value(struct gpio_desc *desc, int value)
 {
 	VALIDATE_DESC_VOID(desc);
 	/* Should be using gpiod_set_value_cansleep() */
-	WARN_ON(desc->gdev->can_sleep);
+	WARN_ON(desc->gdev->chip->can_sleep);
 	gpiod_set_value_nocheck(desc, value);
 }
 EXPORT_SYMBOL_GPL(gpiod_set_value);
@@ -3450,7 +3415,7 @@ EXPORT_SYMBOL_GPL(gpiod_set_array_value);
 int gpiod_cansleep(const struct gpio_desc *desc)
 {
 	VALIDATE_DESC(desc);
-	return desc->gdev->can_sleep;
+	return desc->gdev->chip->can_sleep;
 }
 EXPORT_SYMBOL_GPL(gpiod_cansleep);
 
@@ -4468,10 +4433,9 @@ struct gpio_descs *__must_check gpiod_get_array(struct device *dev,
 {
 	struct gpio_desc *desc;
 	struct gpio_descs *descs;
-	struct gpio_device *gdev;
 	struct gpio_array *array_info = NULL;
+	struct gpio_chip *gc;
 	int count, bitmap_size;
-	unsigned long dflags;
 	size_t descs_size;
 
 	count = gpiod_count(dev, con_id);
@@ -4492,7 +4456,7 @@ struct gpio_descs *__must_check gpiod_get_array(struct device *dev,
 
 		descs->desc[descs->ndescs++] = desc;
 
-		gdev = gpiod_to_gpio_device(desc);
+		gc = gpiod_to_chip(desc);
 		/*
 		 * If pin hardware number of array member 0 is also 0, select
 		 * its chip as a candidate for fast bitmap processing path.
@@ -4500,8 +4464,8 @@ struct gpio_descs *__must_check gpiod_get_array(struct device *dev,
 		if (i == 0 && gpio_chip_hwgpio(desc) == 0) {
 			struct gpio_descs *array;
 
-			bitmap_size = BITS_TO_LONGS(gdev->ngpio > count ?
-						    gdev->ngpio : count);
+			bitmap_size = BITS_TO_LONGS(gc->ngpio > count ?
+						    gc->ngpio : count);
 
 			array = krealloc(descs, descs_size +
 					 struct_size(array_info, invert_mask, 3 * bitmap_size),
@@ -4521,7 +4485,7 @@ struct gpio_descs *__must_check gpiod_get_array(struct device *dev,
 
 			array_info->desc = descs->desc;
 			array_info->size = count;
-			array_info->gdev = gdev;
+			array_info->chip = gc;
 			bitmap_set(array_info->get_mask, 0, count);
 			bitmap_set(array_info->set_mask, 0, count);
 			descs->info = array_info;
@@ -4532,7 +4496,7 @@ struct gpio_descs *__must_check gpiod_get_array(struct device *dev,
 			continue;
 
 		/* Unmark array members which don't belong to the 'fast' chip */
-		if (array_info->gdev != gdev) {
+		if (array_info->chip != gc) {
 			__clear_bit(i, array_info->get_mask);
 			__clear_bit(i, array_info->set_mask);
 		}
@@ -4554,20 +4518,19 @@ struct gpio_descs *__must_check gpiod_get_array(struct device *dev,
 				__clear_bit(i, array_info->set_mask);
 			}
 		} else {
-			dflags = READ_ONCE(desc->flags);
 			/* Exclude open drain or open source from fast output */
-			if (test_bit(FLAG_OPEN_DRAIN, &dflags) ||
-			    test_bit(FLAG_OPEN_SOURCE, &dflags))
+			if (gpiochip_line_is_open_drain(gc, i) ||
+			    gpiochip_line_is_open_source(gc, i))
 				__clear_bit(i, array_info->set_mask);
 			/* Identify 'fast' pins which require invertion */
-			if (test_bit(FLAG_ACTIVE_LOW, &dflags))
+			if (gpiod_is_active_low(desc))
 				__set_bit(i, array_info->invert_mask);
 		}
 	}
 	if (array_info)
 		dev_dbg(dev,
 			"GPIO array info: chip=%s, size=%d, get_mask=%lx, set_mask=%lx, invert_mask=%lx\n",
-			array_info->gdev->label, array_info->size,
+			array_info->chip->label, array_info->size,
 			*array_info->get_mask, *array_info->set_mask,
 			*array_info->invert_mask);
 	return descs;

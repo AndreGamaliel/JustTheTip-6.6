@@ -3528,10 +3528,10 @@ int __xfrm_decode_session(struct net *net, struct sk_buff *skb, struct flowi *fl
 			if (offset > U16_MAX)
 				thoff = (int)offset;
 			flkeys.control.flags &= ~FLOW_DIS_IS_FRAGMENT;
-			flkeys.ports.ports = skb_flow_get_ports(skb,
-								thoff,
-								flkeys.basic.ip_proto,
-								NULL, 0);
+			flkeys.ports.ports = __skb_flow_get_ports(skb,
+								  thoff,
+								  flkeys.basic.ip_proto,
+								  NULL, 0);
 		}
 		decode_session6(&flkeys, fl, reverse);
 		break;

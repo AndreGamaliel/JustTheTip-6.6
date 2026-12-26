@@ -2112,7 +2112,8 @@ int zap_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
 				folio_mark_dirty(folio);
 			if (flush_early) {
 				force_flush = __tlb_remove_page_size(tlb,
-						&folio->page, false, HPAGE_PMD_SIZE);
+						&folio->page, false,
+						HPAGE_PMD_SIZE);
 				queue_page = false;
 				tlb_flush_mmu_tlbonly(tlb);
 			}
@@ -3648,6 +3649,7 @@ out:
 	/* restore to caller's old_memcg */
 	set_active_memcg(old_memcg);
 	xas_destroy(&xas);
+	memalloc_nofs_restore(nofs_flags);
 
 	if (!folio_can_split(folio)) {
 		count_vm_event(!ret ? THP_SHATTER_PAGE : THP_SHATTER_PAGE_FAILED);

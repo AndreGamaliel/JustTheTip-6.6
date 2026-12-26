@@ -179,14 +179,10 @@ enum xfrm_replay_mode {
 /* Full description of state of transformer. */
 struct xfrm_state {
 	possible_net_t		xs_net;
-#ifdef __GENKSYMS__
 	union {
 		struct hlist_node	gclist;
 		struct hlist_node	bydst;
 	};
-#else
-	struct hlist_node	bydst;
-#endif
 	struct hlist_node	bysrc;
 	struct hlist_node	byspi;
 	struct hlist_node	byseq;
@@ -300,9 +296,6 @@ struct xfrm_state {
 	/* Private data of this transformer, format is opaque,
 	 * interpreted by xfrm_type methods. */
 	void			*data;
-#ifndef __GENKSYMS__
-	struct hlist_node	gclist;
-#endif
 };
 
 static inline struct net *xs_net(struct xfrm_state *x)

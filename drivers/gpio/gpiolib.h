@@ -34,8 +34,6 @@
  * @descs: array of ngpio descriptors.
  * @ngpio: the number of GPIO lines on this GPIO device, equal to the size
  * of the @descs array.
- * @can_sleep: indicate whether the GPIO chip driver's callbacks can sleep
- * implying that they cannot be used from atomic context
  * @base: GPIO base in the DEPRECATED global Linux GPIO numberspace, assigned
  * at device creation time.
  * @label: a descriptive name for the GPIO device, such as the part number
@@ -49,7 +47,6 @@
  * @sem: protects the structure from a NULL-pointer dereference of @chip by
  *       user-space operations when the device gets unregistered during
  *       a hot-unplug event
- * @srcu: protects the pointer to the underlying GPIO chip
  * @pin_ranges: range of pins served by the GPIO driver
  *
  * This state container holds most of the runtime variable data
@@ -83,10 +80,7 @@ struct gpio_device {
 	 */
 	struct list_head pin_ranges;
 #endif
-	ANDROID_KABI_USE(1, bool can_sleep);
-#ifndef __GENKSYMS__
-	struct srcu_struct	srcu;
-#endif
+	ANDROID_KABI_RESERVE(1);
 };
 
 static inline struct gpio_device *to_gpio_device(struct device *dev)
@@ -102,7 +96,7 @@ static __maybe_unused const char * const gpio_suffixes[] = { "gpios", "gpio" };
  *
  * @desc:		Array of pointers to the GPIO descriptors
  * @size:		Number of elements in desc
- * @gdev:		Parent GPIO device
+ * @chip:		Parent GPIO chip
  * @get_mask:		Get mask used in fastpath
  * @set_mask:		Set mask used in fastpath
  * @invert_mask:	Invert mask used in fastpath
@@ -117,7 +111,7 @@ struct gpio_array {
 	struct gpio_chip	*chip;
 	unsigned long		*get_mask;
 	unsigned long		*set_mask;
-	ANDROID_KABI_USE(1, struct gpio_device *gdev);
+	ANDROID_KABI_RESERVE(1);
 	unsigned long		invert_mask[];
 };
 

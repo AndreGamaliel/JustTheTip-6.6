@@ -190,12 +190,6 @@ static bool remove_migration_pte(struct folio *dst,
 {
 	struct folio *src = arg;
 	DEFINE_FOLIO_VMA_WALK(pvmw, src, vma, addr, PVMW_SYNC | PVMW_MIGRATION);
-	bool bypass = false;
-
-	trace_android_vh_mm_remove_migration_pte_bypass(dst, vma, addr,
-							src, &bypass);
-	if (bypass)
-		return true;
 
 	while (page_vma_mapped_walk(&pvmw)) {
 		rmap_t rmap_flags = RMAP_NONE;
@@ -1874,7 +1868,7 @@ static int migrate_pages_batch(struct list_head *from,
 			case MIGRATEPAGE_UNMAP:
 				list_move_tail(&folio->lru, &unmap_folios);
 				list_move_tail(&dst->lru, &dst_folios);
-				trace_android_vh_migrate_pages_batch_break(folio, from,
+				trace_android_vh_migrate_pages_batch_break(folio, &pending_folios,
 						reason, &migrate_break, &nr_left);
 				if (migrate_break) {
 					nr_failed += nr_left;
